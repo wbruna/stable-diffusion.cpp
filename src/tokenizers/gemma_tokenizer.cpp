@@ -1,5 +1,7 @@
 #include "gemma_tokenizer.h"
 
+#include <stdexcept>
+
 #include "core/util.h"
 #include "ggml.h"
 #include "json.hpp"
@@ -16,15 +18,26 @@ std::string GemmaTokenizer::normalize(const std::string& text) const {
 }
 
 void GemmaTokenizer::load_from_merges(const std::string& merges_utf8_str, const std::string& vocab_utf8_str) {
+    if (merges_utf8_str.empty() || vocab_utf8_str.empty()) {
+        throw std::runtime_error("Gemma tokenizer: empty merges or vocab JSON");
+    }
     nlohmann::json vocab;
     try {
         vocab = nlohmann::json::parse(vocab_utf8_str);
-    } catch (const nlohmann::json::parse_error&) {
-        GGML_ABORT("invalid vocab json str");
+    } catch (const nlohmann::json::parse_error& error) {
+        // Throw instead of GGML_ABORT so embedded (GGUF-reconstructed)
+        // vocabularies can fall back to the built-in Gemma tokenizer.
+        throw std::runtime_error(std::string("Gemma tokenizer: invalid vocab JSON: ") + error.what());
+    }
+    if (!vocab.is_object() || vocab.empty()) {
+        throw std::runtime_error("Gemma tokenizer: vocab JSON is not a nonempty object");
     }
     for (const auto& [key, value] : vocab.items()) {
+        if (!value.is_number_integer()) {
+            throw std::runtime_error("Gemma tokenizer: vocab entry '" + key + "' is not an integer token ID");
+        }
         std::u32string token = utf8_to_utf32(key);
-        int i                = value;
+        int i                = value.get<int>();
         encoder[token]       = i;
         decoder[i]           = token;
     }
@@ -35,9 +48,15 @@ void GemmaTokenizer::load_from_merges(const std::string& merges_utf8_str, const 
     std::vector<std::pair<std::u32string, std::u32string>> merge_pairs;
     for (const auto& merge : merges) {
         size_t space_pos = merge.find(' ');
+        if (space_pos == std::u32string::npos) {
+            continue;  // malformed line; skip instead of emitting a (whole, "") pair
+        }
         merge_pairs.emplace_back(merge.substr(0, space_pos), merge.substr(space_pos + 1));
     }
     LOG_DEBUG("merges size %zu", merge_pairs.size());
+    if (merge_pairs.empty()) {
+        throw std::runtime_error("Gemma tokenizer: merge table is empty");
+    }
 
     int rank = 0;
     for (const auto& merge : merge_pairs) {
